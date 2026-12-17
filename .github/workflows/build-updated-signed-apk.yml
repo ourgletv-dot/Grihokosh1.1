@@ -1,0 +1,223 @@
+name: Build Updated Signed Release APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-signed-release:
+    name: Build & Release Signed APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Validate signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::Missing required GitHub Actions secret: ANDROID_KEYSTORE_BASE64" >&2
+            exit 1
+          fi
+          if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::Missing required GitHub Actions secret: ANDROID_KEYSTORE_PASSWORD" >&2
+            exit 1
+          fi
+          if [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+            echo "::error::Missing required GitHub Actions secret: ANDROID_KEY_ALIAS" >&2
+            exit 1
+          fi
+          if [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "::error::Missing required GitHub Actions secret: ANDROID_KEY_PASSWORD" >&2
+            exit 1
+          fi
+          echo "All required Android signing secrets are present."
+
+      - name: Restore and verify existing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          KEYSTORE_FILE="${GITHUB_WORKSPACE}/upload-keystore.jks"
+          rm -f "$KEYSTORE_FILE"
+
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"; then
+            echo "::error::Failed to decode ANDROID_KEYSTORE_BASE64 into upload-keystore.jks" >&2
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Restored upload-keystore.jks is missing or empty" >&2
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+
+          if ! keytool -list \
+            -keystore "$KEYSTORE_FILE" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Failed to open upload-keystore.jks or locate signing alias with ANDROID_KEYSTORE_PASSWORD" >&2
+            rm -f "$KEYSTORE_FILE"
+            exit 1
+          fi
+
+          ABS_KEYSTORE_PATH="$(readlink -f "$KEYSTORE_FILE")"
+          echo "ANDROID_KEYSTORE_PATH=${ABS_KEYSTORE_PATH}" >> "$GITHUB_ENV"
+
+          KEYSTORE_CERT_SHA256=$(keytool -exportcert -rfc \
+            -keystore "$ABS_KEYSTORE_PATH" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -alias "$ANDROID_KEY_ALIAS" \
+            | openssl x509 -noout -fingerprint -sha256 \
+            | sed 's/^.*=//; s/://g' \
+            | tr '[:upper:]' '[:lower:]')
+
+          if [ -z "$KEYSTORE_CERT_SHA256" ]; then
+            echo "::error::Could not extract public certificate SHA-256 fingerprint from restored keystore" >&2
+            exit 1
+          fi
+
+          echo "KEYSTORE_CERT_SHA256=${KEYSTORE_CERT_SHA256}" >> "$GITHUB_ENV"
+          echo "Restored existing keystore and verified alias access."
+
+      - name: Detect Android application module and version metadata
+        run: |
+          ANDROID_PROJECT_DIR="${GITHUB_WORKSPACE}/android"
+          if [ ! -f "${ANDROID_PROJECT_DIR}/gradlew" ]; then
+            echo "::error::Gradle wrapper not found in ${ANDROID_PROJECT_DIR}" >&2
+            exit 1
+          fi
+
+          APP_MODULE_DIR=""
+          for build_file in "${ANDROID_PROJECT_DIR}"/*/build.gradle "${ANDROID_PROJECT_DIR}"/*/build.gradle.kts; do
+            [ -f "$build_file" ] || continue
+            if grep -qE "com\.android\.application" "$build_file"; then
+              APP_MODULE_DIR="$(dirname "$build_file")"
+              APP_BUILD_FILE="$build_file"
+              break
+            fi
+          done
+
+          if [ -z "${APP_MODULE_DIR:-}" ] || [ ! -f "${APP_BUILD_FILE:-}" ]; then
+            echo "::error::Could not detect an Android application module applying com.android.application under ${ANDROID_PROJECT_DIR}" >&2
+            exit 1
+          fi
+
+          APP_ID=$(grep -E "applicationId\s*(=|\s)" "$APP_BUILD_FILE" | head -n1 | sed -E 's/.*applicationId[[:space:]=]+["'\'']([^"'\'']+)["'\''].*/\1/')
+          APP_VERSION_CODE=$(grep -E "versionCode\s*(=|\s)" "$APP_BUILD_FILE" | head -n1 | sed -E 's/.*versionCode[[:space:]=]+([0-9]+).*/\1/')
+          APP_VERSION_NAME=$(grep -E "versionName\s*(=|\s)" "$APP_BUILD_FILE" | head -n1 | sed -E 's/.*versionName[[:space:]=]+["'\'']([^"'\'']+)["'\''].*/\1/')
+
+          if [ -z "$APP_ID" ] || [ -z "$APP_VERSION_CODE" ] || [ -z "$APP_VERSION_NAME" ]; then
+            echo "::error::Failed to parse applicationId, versionCode, or versionName from ${APP_BUILD_FILE}" >&2
+            exit 1
+          fi
+
+          echo "ANDROID_PROJECT_DIR=${ANDROID_PROJECT_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_APP_MODULE_DIR=${APP_MODULE_DIR}" >> "$GITHUB_ENV"
+          echo "APP_ID=${APP_ID}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=${APP_VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=${APP_VERSION_NAME}" >> "$GITHUB_ENV"
+
+          echo "Detected module: $(basename "$APP_MODULE_DIR") | applicationId: ${APP_ID} | versionCode: ${APP_VERSION_CODE} | versionName: ${APP_VERSION_NAME}"
+
+      - name: Build signed release APK
+        working-directory: ${{ env.ANDROID_PROJECT_DIR }}
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Locate and verify signed release APK
+        run: |
+          RELEASE_DIR="${ANDROID_APP_MODULE_DIR}/build/outputs/apk/release"
+          if [ ! -d "$RELEASE_DIR" ]; then
+            echo "::error::Release APK output directory not found: ${RELEASE_DIR}" >&2
+            exit 1
+          fi
+
+          APK_PATH=$(find "$RELEASE_DIR" -maxdepth 3 -type f -name "*.apk" ! -name "*-unsigned.apk" | sort | head -n1)
+          if [ -z "${APK_PATH:-}" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::No signed release APK found in ${RELEASE_DIR}" >&2
+            ls -la "$RELEASE_DIR" >&2 || true
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT/build-tools" ]; then
+            echo "::error::Android SDK build-tools directory not found" >&2
+            exit 1
+          fi
+
+          LATEST_BUILD_TOOLS=$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n1)
+          APKSIGNER="${SDK_ROOT}/build-tools/${LATEST_BUILD_TOOLS}/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner executable not found at ${APKSIGNER}" >&2
+            exit 1
+          fi
+
+          VERIFY_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")
+          echo "$VERIFY_OUTPUT"
+
+          if echo "$VERIFY_OUTPUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK is signed with the Android debug key instead of the release keystore" >&2
+            exit 1
+          fi
+
+          APK_CERT_SHA256=$(echo "$VERIFY_OUTPUT" \
+            | grep -im1 'certificate SHA-256 digest:' \
+            | sed -E 's/.*digest:[[:space:]]*//I' \
+            | tr -d '[:space:]' \
+            | tr '[:upper:]' '[:lower:]')
+
+          if [ -z "$APK_CERT_SHA256" ] || [ "$APK_CERT_SHA256" != "$KEYSTORE_CERT_SHA256" ]; then
+            echo "::error::APK signer certificate SHA-256 does not match the restored keystore certificate" >&2
+            exit 1
+          fi
+
+          echo "SIGNED_APK_PATH=${APK_PATH}" >> "$GITHUB_ENV"
+          echo "Verified signed release APK: ${APK_PATH}"
+
+      - name: Clean up restored keystore
+        if: always()
+        run: |
+          rm -f "${GITHUB_WORKSPACE}/upload-keystore.jks"
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
+            rm -f "$ANDROID_KEYSTORE_PATH"
+          fi
+
+      - name: Upload signed release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Updated-Signed-Release-APK
+          path: ${{ env.SIGNED_APK_PATH }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release with signed APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_TAG="v${APP_VERSION_NAME}-run-${GITHUB_RUN_NUMBER}"
+          RELEASE_TITLE="Signed Release APK v${APP_VERSION_NAME}"
+          gh release create "$RELEASE_TAG" "$SIGNED_APK_PATH" \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TITLE" \
+            --notes "Updated signed release APK for ${APP_ID} (versionName: ${APP_VERSION_NAME}, versionCode: ${APP_VERSION_CODE}, workflow run #${GITHUB_RUN_NUMBER})."
